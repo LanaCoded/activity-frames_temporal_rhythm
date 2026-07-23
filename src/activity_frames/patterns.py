@@ -8,11 +8,15 @@ only when it actually repeated.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from statistics import mean
+import math
 from urllib.parse import urlsplit
 
 from .db import Database
 
 MIN_FREQUENCY = 3
+_MIN_RHYTHM_REPEATS = 3
+_SECOND_BIN = 60  # 1 minute bins
 _GENERIC_ELEMENTS = {"scroll area", "group", "cell", "text", "text field"}
 
 
@@ -40,6 +44,7 @@ def detect(db: Database, start_utc: str, end_utc: str,
         out += daily_habits(db, start_utc, end_utc)
     out += url_patterns(db, start_utc, end_utc)
     out += app_switching(db, start_utc, end_utc)
+    out += temporal_patterns(db, start_utc, end_utc)  # Temporal rhythm detection
     return out
 
 
@@ -251,3 +256,107 @@ def daily_habits(db: Database, start: str, end: str) -> list[WorkPattern]:
         )
         for n, h in keep[:10]
     ]
+
+
+def temporal_patterns(db: Database, start_utc: str, end_utc: str) -> list[WorkPattern]:
+    """Detect temporal rhythms in focused frame timestamps.
+
+    Analyzes frame timestamps for repeating intervals (e.g., Pomodoro-style focus cycles).
+    Returns WorkPattern(kind='temporal_rhythm', ...) for significant rhythms found.
+
+    Algorithm:
+    1. Query frames table for focused=1 timestamps in time window, ordered ascending
+    2. Convert timestamps to seconds since first timestamp
+    3. Bin seconds into SECOND_BIN-second intervals, counting frames per bin
+    4. Compute autocorrelation to find lag(s) with significant correlation (> 0.2 × max correlation)
+    5. For each significant lag, compute period in seconds and count full periods in window
+    6. Keep only those with count >= MIN_RHYTHM_REPEATS
+    7. Return WorkPattern instances for each significant rhythm
+    """
+    # Query focused frames in time window
+    rows = db.rows(
+        """
+        SELECT timestamp FROM frames
+        WHERE timestamp BETWEEN ? AND ?
+          AND focused = 1
+        ORDER BY timestamp ASC
+        """,
+        (start_utc, end_utc),
+    )
+
+    if len(rows) < _MIN_RHYTHM_REPEATS * 2:  # Need at least 2 full cycles to detect rhythm
+        return []
+
+    # Convert timestamps to seconds since first timestamp
+    from ._time import parse_epoch
+    timestamps = [parse_epoch(row[0]) for row in rows if row[0]]
+    if len(timestamps) < _MIN_RHYTHM_REPEATS * 2:
+        return []
+
+    first_timestamp = timestamps[0]
+    seconds_since_start = [t - first_timestamp for t in timestamps]
+
+    # Bin into SECOND_BIN-second intervals
+    max_time = seconds_since_start[-1] if seconds_since_start else 0
+    if max_time < _SECOND_BIN:  # Need at least one full bin
+        return []
+
+    num_bins = int(math.ceil(max_time / _SECOND_BIN))
+    binned_counts = [0] * (num_bins + 1)
+
+    for sec in seconds_since_start:
+        bin_index = int(sec // _SECOND_BIN)
+        if bin_index < len(binned_counts):
+            binned_counts[bin_index] += 1
+
+    # Compute autocorrelation to find lag(s) with significant correlation
+    mean_count = mean(binned_counts) if binned_counts else 0
+    variance = sum((x - mean_count) ** 2 for x in binned_counts) / len(binned_counts) if binned_counts else 0
+
+    if variance == 0:  # Avoid division by zero
+        return []
+
+    # Calculate autocorrelation for lags up to half the number of bins
+    max_lag = min(len(binned_counts) // 2, 100)  # Limit to reasonable lags
+    autocorrelations = []
+
+    for lag in range(1, max_lag + 1):
+        if lag >= len(binned_counts):
+            break
+        covariance = sum((binned_counts[i] - mean_count) * (binned_counts[i + lag] - mean_count)
+                        for i in range(len(binned_counts) - lag))
+        autocorrelation = covariance / (variance * len(binned_counts))
+        autocorrelations.append(autocorrelation)
+
+    if not autocorrelations:
+        return []
+
+    # Find lags with significant correlation (> 0.2 × max correlation)
+    max_corr = max(autocorrelations) if autocorrelations else 0
+    threshold = 0.2 * max_corr
+    significant_lags = [i + 1 for i, corr in enumerate(autocorrelations) if corr > threshold]
+
+    # Convert lags to periods and count repetitions
+    patterns = []
+    window_duration = seconds_since_start[-1] if seconds_since_start else 0
+
+    for lag in significant_lags:
+        period_seconds = lag * _SECOND_BIN
+        if period_seconds < _SECOND_BIN:  # Skip periods less than one bin
+            continue
+
+        # Count how many full periods fit in the window
+        period_count = int(window_duration // period_seconds)
+
+        if period_count >= _MIN_RHYTHM_REPEATS:
+            period_minutes = period_seconds // 60
+            label = f"Temporal rhythm: ~{period_minutes} min period ({period_count}x observed)"
+            patterns.append(
+                WorkPattern(
+                    kind="temporal_rhythm",
+                    label=label,
+                    count=period_count
+                )
+            )
+
+    return patterns
